@@ -2,150 +2,180 @@ using OpenAI_API;
 using OpenAI_API.Chat;
 using OpenAI_API.Models;
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
+[RequireComponent(typeof(AudioSource))]
 public class OpenAiTextChat : MonoBehaviour
 {
-    private GameObject chatUI;
+    /* ------------ Inspector fields ------------ */
     public GameObject conversationCamera;
     public AudioClip startSound;
     public AudioClip stopSound;
     public AudioClip sendSound;
     public AudioClip receiveSound;
+
+    [Header("Dialogue")]
+    public string botName = "Bot";
+    [TextArea(5, 20)]
+    public string initialRole = "You are a kind villager in the town of Vibeland";
+    public string startString = "Approaching the villager..";
+
+    [Header("Voice-over (Edge TTS)")]
+    public bool enableVoiceOver = true;
+
+    /* ------------ private state ------------ */
+    private GameObject chatUI;
     private AudioSource audioSource;
     private TMP_InputField inputField;
     private Button okButton;
     private TMP_Text outputField;
     private GameObject player;
 
-    public string botName = "Bot";
-    
-    [TextArea(5, 20)]   //minlines, maxlines
-    public string initialRole = "You are a kind villager in the town of Vibeland";
-    public string startString = "Approaching the villager..";
-    public static string latestResponseMessage = "";
-
     private OpenAIAPI api;
     private List<ChatMessage> messages;
+    private TextToSpeechService ttsService;
 
-    void OnEnable()
+    public static string latestResponseMessage = "";
+
+    /* ========== Unity lifecycle ========== */
+
+    private void OnEnable()
     {
-        //Sound setup
-        audioSource = this.GetComponent<AudioSource>();
+        /* -- sound */
+        audioSource = GetComponent<AudioSource>();
         audioSource.clip = startSound;
         audioSource.Play();
 
-        //Player setup
+        /* -- player & camera */
         player = GameObject.FindGameObjectWithTag("Player");
-        player.GetComponent<PlayerFunctions>().DisablePlayer();
-
-        //Camera setup
+        player.GetComponent<PlayerFunctions>()?.DisablePlayer();
         conversationCamera.SetActive(true);
 
-        //UI Setup
+        /* -- chat UI */
         chatUI = GameObject.FindGameObjectWithTag("ChatUI");
         chatUI.GetComponent<Canvas>().enabled = true;
-        inputField = chatUI.transform.GetComponentInChildren<TMP_InputField>();
-        okButton = chatUI.transform.GetComponentInChildren<Button>();
-        outputField = chatUI.transform.GetComponentInChildren<TMP_Text>();
+        inputField = chatUI.GetComponentInChildren<TMP_InputField>();
+        okButton   = chatUI.GetComponentInChildren<Button>();
+        outputField = chatUI.GetComponentInChildren<TMP_Text>();
 
-        api = new OpenAIAPI(); //Gets api key from default location. In your username's folder on Windows.
-        okButton.onClick.AddListener(() => GetResponse());
+        /* -- OpenAI */
+        api = new OpenAIAPI(ReadOpenAIKeyFromFile());
+        // Create a NEW messages list for THIS specific NPC conversation
+        messages = new List<ChatMessage> { new ChatMessage(ChatMessageRole.System, initialRole) };
         
+        // Clear any existing listeners and add fresh one
+        okButton.onClick.RemoveAllListeners();
+        okButton.onClick.AddListener(GetResponse);
 
-        messages = new List<ChatMessage>
-        {
+        /* -- TTS */
+        ttsService = GetComponent<TextToSpeechService>() ?? 
+                     gameObject.AddComponent<TextToSpeechService>();
 
-            new ChatMessage(ChatMessageRole.System, initialRole)
-
-        };
-
+        /* -- UI init */
         inputField.text = "";
-        outputField.text = "";
-
-        Debug.Log(startString);
         outputField.text = startString;
+        
+        Debug.Log($"[OpenAiTextChat] {gameObject.name} initialized with role: {initialRole.Substring(0, Math.Min(50, initialRole.Length))}...");
     }
 
-    void Update()
+    private void OnDisable()
+    {
+        // Clean up when conversation ends
+        if (okButton != null)
+        {
+            okButton.onClick.RemoveAllListeners();
+        }
+        
+        // Clear this NPC's conversation history
+        messages?.Clear();
+        messages = null;
+    }
+
+    private void Update()
     {
         if (Input.GetKeyUp(KeyCode.Escape)) StopConversation();
         if (Input.GetKeyUp(KeyCode.Return)) okButton.onClick.Invoke();
     }
-    void StopConversation()
-    {
-        audioSource.clip = stopSound;
-        audioSource.Play();
 
+    /* ========== Conversation control ========== */
+
+    private void StopConversation()
+    {
+        ttsService?.StopSpeaking();
+
+        audioSource.PlayOneShot(stopSound);
         chatUI.GetComponent<Canvas>().enabled = false;
         conversationCamera.SetActive(false);
 
-        player.GetComponent<PlayerFunctions>().EnablePlayer();
+        player.GetComponent<PlayerFunctions>()?.EnablePlayer();
 
-        gameObject.GetComponent<BotIdle>().enabled = true;
-        this.enabled = false;
-
+        GetComponent<BotIdle>().enabled = true;
+        enabled = false;
     }
- 
-    async void GetResponse()
+
+    private async void GetResponse()
     {
-        if (this.enabled == false) return;
-        if (inputField.text.Length < 1) return;
+        if (inputField.text.Length == 0) return;
 
-        audioSource.clip = sendSound;
-        audioSource.Play();
+        audioSource.PlayOneShot(sendSound);
+        okButton.interactable = false;
 
-        okButton.enabled = false;
-
-        ChatMessage userMessage = new ChatMessage();
-        userMessage.Role = ChatMessageRole.User;    //Sets role to user
-         
-        userMessage.Content = inputField.text;      //Sets content to what is in the text field
-
-        if (userMessage.Content.Length > 100) userMessage.Content = userMessage.Content.Substring(0, 100);  //Shortens for safety
-
-        Debug.Log(string.Format("{0}: {1}", userMessage.rawRole, userMessage.Content)); //Logs user input
-        outputField.text = string.Format("You: {0}", userMessage.Content);
+        var userMessage = new ChatMessage(ChatMessageRole.User,
+            inputField.text.Length > 100 ? inputField.text.Substring(0, 100) : inputField.text);
 
         messages.Add(userMessage);
+        outputField.text = $"You: {userMessage.Content}";
         inputField.text = "";
 
         try
         {
-            var chatResult = await api.Chat.CreateChatCompletionAsync(new ChatRequest()
+            var chatResult = await api.Chat.CreateChatCompletionAsync(new ChatRequest
             {
-                Model = Model.ChatGPTTurbo,
+                Model       = Model.ChatGPTTurbo,
                 Temperature = 0.1,
-                MaxTokens = 90,
-                Messages = messages
+                MaxTokens   = 90,
+                Messages    = messages
             });
 
-            ChatMessage responseMessage = new ChatMessage();
-            responseMessage.Role = chatResult.Choices[0].Message.Role;       //Get role first choice from list of responses
-            responseMessage.Content = chatResult.Choices[0].Message.Content; //Get content first choice from list of responses
+            var responseMessage = chatResult.Choices[0].Message;
             latestResponseMessage = responseMessage.Content;
-
-            Debug.Log(string.Format("{0}: {1}", responseMessage.rawRole, responseMessage.Content)); //Logs response output
-            outputField.text = string.Format("You: {0}\n\n{1}: {2}", userMessage.Content, botName, responseMessage.Content);
-
             messages.Add(responseMessage);
+
+            outputField.text = $"You: {userMessage.Content}\n\n{botName}: {responseMessage.Content}";
+            audioSource.PlayOneShot(receiveSound);
+
+            if (enableVoiceOver && ttsService != null)
+            {
+                ttsService.SpeakText(responseMessage.Content,
+                    () => okButton.interactable = true);   // re-enable when done
+            }
+            else
+            {
+                okButton.interactable = true;
+            }
         }
         catch (Exception e)
         {
-            outputField.text = "Sorry, something went wrong: " + e;
+            outputField.text = $"Sorry, something went wrong: {e.Message}";
+            okButton.interactable = true;
         }
-        //Try and catch used to display errors in game
+    }
 
+    /* ========== Helpers ========== */
 
+    // --------------- keep this ---------------
+    private string ReadOpenAIKeyFromFile()
+    {
+        const string filePath = "/home/tumendambiev/Unity/Unity-ChatGPT-NPCs/.openai";
+        if (!System.IO.File.Exists(filePath)) return null;
 
-        audioSource.clip = receiveSound;
-        audioSource.Play();
+        foreach (var line in System.IO.File.ReadAllLines(filePath))
+            if (line.StartsWith("OPENAI_KEY="))
+                return line.Substring("OPENAI_KEY=".Length);
 
-        okButton.enabled = true;
-
+        return null;
     }
 }
